@@ -49,7 +49,9 @@ class SmolVLMTextEmbedder(ContextEmbedder):
         return ["" if random.random() < p else c for c in context]
 
     @torch._dynamo.disable  # type: ignore[reportUnknownMemberType]
-    def forward(self, context: list[str], p: float = 0, force_padding: bool = False) -> ContextEmbedderOutput:
+    def forward(  # type: ignore[reportIncompatibleMethodOverride]  # torch._dynamo.disable is untyped
+        self, context: list[str], p: float = 0, force_padding: bool = False
+    ) -> ContextEmbedderOutput:
         """Compute smolVLM text embeddings.
 
         Args:

@@ -3,7 +3,7 @@ name = "diffulab"
 version = "0.1.0"
 description = "DiffuLab is designed to provide a simple and flexible way to train diffusion models while allowing full customization of its core components"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "accelerate>=1.4.0",
     "blobfile>=3.1.0",

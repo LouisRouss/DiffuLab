@@ -1,5 +1,4 @@
 import enum
-from typing import cast
 
 import torch
 from torch import Tensor
@@ -218,7 +217,7 @@ class DDPM(GaussianSampler):
             min_log = extract_into_tensor(self.posterior_log_variance_clipped, t, x_shape)
             max_log = extract_into_tensor(self.betas, t, x_shape).log()
             w = (log_var + 1) / 2
-            lv = cast(Tensor, w * max_log + (1 - w) * min_log)
+            lv = w * max_log + (1 - w) * min_log
             return lv.exp(), lv
 
         dispatch = {
