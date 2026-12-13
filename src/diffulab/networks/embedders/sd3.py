@@ -1,5 +1,5 @@
 import random
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 from jaxtyping import Bool, Float
@@ -7,9 +7,6 @@ from torch import Tensor
 from transformers import AutoTokenizer, CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5Tokenizer
 
 from diffulab.networks.embedders.common import ContextEmbedder, ContextEmbedderOutput
-
-if TYPE_CHECKING:
-    from transformers.models.clip.tokenization_clip_fast import CLIPTokenizerFast
 
 
 class SD3TextEmbedder(ContextEmbedder):
@@ -43,15 +40,19 @@ class SD3TextEmbedder(ContextEmbedder):
         self._n_output = 2
 
         # load l_14
-        self.clip_l14 = CLIPTextModel.from_pretrained("openai/clip-vit-large-patch14", device_map=device)  # type: ignore
-        self.tokenizer_l14: CLIPTokenizerFast = AutoTokenizer.from_pretrained(  # type: ignore
+        self.clip_l14 = CLIPTextModel.from_pretrained(  # type: ignore
+            "openai/clip-vit-large-patch14", device_map=device, dtype=torch.float32
+        )
+        self.tokenizer_l14: CLIPTokenizer = AutoTokenizer.from_pretrained(  # type: ignore
             "openai/clip-vit-large-patch14", device_map=device
         )
         self.clip_l14.eval()
         self.clip_l14.requires_grad_(False)
 
         # load g_14
-        self.clip_g14 = CLIPTextModel.from_pretrained("laion/CLIP-ViT-bigG-14-laion2B-39B-b160", device_map=device)  # type: ignore
+        self.clip_g14 = CLIPTextModel.from_pretrained(  # type: ignore
+            "laion/CLIP-ViT-bigG-14-laion2B-39B-b160", device_map=device, dtype=torch.float32
+        )
 
         self.tokenizer_g14: CLIPTokenizer = CLIPTokenizer.from_pretrained(  # type: ignore
             "laion/CLIP-ViT-bigG-14-laion2B-39B-b160", device_map=device
@@ -60,7 +61,7 @@ class SD3TextEmbedder(ContextEmbedder):
         self.clip_g14.requires_grad_(False)
 
         # load t5
-        self.t5 = T5EncoderModel.from_pretrained("google/t5-v1_1-xl", from_tf=True)  # type: ignore
+        self.t5 = T5EncoderModel.from_pretrained("google/t5-v1_1-xl", dtype=torch.float32)  # type: ignore
         self.tokenizer_t5 = cast(
             T5Tokenizer,
             T5Tokenizer.from_pretrained(  # type: ignore

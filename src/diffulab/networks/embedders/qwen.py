@@ -1,11 +1,14 @@
 import random
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor
 from transformers import Qwen2Tokenizer, Qwen3VLForConditionalGeneration
 
 from diffulab.networks.embedders.common import ContextEmbedder, ContextEmbedderOutput
+
+if TYPE_CHECKING:
+    from transformers import Qwen3VLTextConfig
 
 
 class QwenTextEmbedder(ContextEmbedder):
@@ -23,7 +26,9 @@ class QwenTextEmbedder(ContextEmbedder):
         self.prompt_template_encoder_start_idx = 34
         self.max_length = max_length
 
-        self._output_size: tuple[int] = (self.model.config.text_config.hidden_size,)
+        # transformers 5 types `text_config` as `dict | PreTrainedConfig | None`; it is always built by then.
+        text_config = cast("Qwen3VLTextConfig", self.model.config.text_config)
+        self._output_size: tuple[int] = (text_config.hidden_size,)
         self._n_output = 1
 
     def _get_prompt_template(self) -> str:

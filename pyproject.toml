@@ -7,7 +7,7 @@ requires-python = ">=3.10"
 dependencies = [
     "accelerate>=1.4.0",
     "blobfile>=3.1.0",
-    "diffusers==0.36.0",
+    "diffusers==0.38.0",
     "einops>=0.8.1",
     "ema-pytorch>=0.7.7",
     "hydra-core>=1.3.2",
@@ -15,11 +15,11 @@ dependencies = [
     "loguru>=0.7.3",
     "mosaicml-streaming>=0.12.0",
     "omegaconf>=2.3.0",
-    "pyopenssl==23.2.0",
+    "pyopenssl>=26.0.0",
     "sentencepiece>=0.2.1",
     "tiktoken>=0.11.0",
     "torch>=2.6.0",
-    "transformers==4.57.3",
+    "transformers==5.10.0",
     "wandb>=0.19.6",
 ]
 
@@ -37,6 +37,11 @@ repa = [
 prefgrpo = [
     "qwen-vl-utils>=0.0.11",
 ]
+
+[tool.uv]
+# mosaicml-streaming (<=0.13.0) declares transformers<5 but only imports BatchFeature and BatchEncoding,
+# which transformers 5 still provides. Keep this override in sync with the transformers pin above.
+override-dependencies = ["transformers==5.10.0"]
 
 [tool.uv.sources]
 diffulab = {workspace = true}
