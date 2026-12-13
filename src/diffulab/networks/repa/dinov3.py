@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from transformers.feature_extraction_utils import BatchFeature
     from transformers.modeling_outputs import BaseModelOutputWithPooling
     from transformers.models.dinov3_vit import (
-        DINOv3ViTImageProcessorFast,
+        DINOv3ViTImageProcessor,
         DINOv3ViTModel,
     )
 
@@ -26,12 +26,13 @@ class DinoV3(REPA):
         cancel_affine: bool = False,
     ) -> None:
         super().__init__()
-        self.processor = cast("DINOv3ViTImageProcessorFast", AutoImageProcessor.from_pretrained(dino_model))  # type: ignore[reportUnknownMemberType]
+        self.processor = cast("DINOv3ViTImageProcessor", AutoImageProcessor.from_pretrained(dino_model))  # type: ignore[reportUnknownMemberType]
         self._encoder = cast(
             "DINOv3ViTModel",
             AutoModel.from_pretrained(  # type: ignore[reportUnknownMemberType]
                 dino_model,
                 device_map="auto",
+                dtype=torch.float32,
             ),
         )
         if cancel_affine:

@@ -3,7 +3,7 @@ from typing import cast
 
 import torch
 from torch import Tensor
-from transformers import GPT2TokenizerFast, Idefics3ForConditionalGeneration
+from transformers import GPT2Tokenizer, Idefics3ForConditionalGeneration  # gitleaks:allow (class names, not a key)
 
 from diffulab.networks.embedders.common import ContextEmbedder, ContextEmbedderOutput
 
@@ -21,7 +21,7 @@ class SmolVLMTextEmbedder(ContextEmbedder):
         )
         self.model.eval()
         self.model.requires_grad_(False)
-        self.tokenizer: GPT2TokenizerFast = GPT2TokenizerFast.from_pretrained(model_id, device_map=device)  # type: ignore
+        self.tokenizer: GPT2Tokenizer = GPT2Tokenizer.from_pretrained(model_id, device_map=device)  # type: ignore
         self.prompt_template: str = self._get_prompt_template()
         self.prompt_template_encoder_start_idx = 33
         self.max_length = max_length

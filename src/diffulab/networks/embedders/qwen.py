@@ -1,11 +1,14 @@
 import random
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import Tensor
 from transformers import Qwen2Tokenizer, Qwen3VLForConditionalGeneration
 
 from diffulab.networks.embedders.common import ContextEmbedder, ContextEmbedderOutput
+
+if TYPE_CHECKING:
+    from transformers import Qwen3VLTextConfig
 
 
 class QwenTextEmbedder(ContextEmbedder):
@@ -23,7 +26,9 @@ class QwenTextEmbedder(ContextEmbedder):
         self.prompt_template_encoder_start_idx = 34
         self.max_length = max_length
 
-        self._output_size: tuple[int] = (self.model.config.text_config.hidden_size,)
+        # transformers 5 types `text_config` as `dict | PreTrainedConfig | None`; it is always built by then.
+        text_config = cast("Qwen3VLTextConfig", self.model.config.text_config)
+        self._output_size: tuple[int] = (text_config.hidden_size,)
         self._n_output = 1
 
     def _get_prompt_template(self) -> str:
@@ -69,14 +74,21 @@ class QwenTextEmbedder(ContextEmbedder):
             return_tensors="pt",
         ).to(self.model.device)
 
-        embeddings = cast(
-            Tensor,
+        # The embeddings are the last decoder layer's output *before* the final RMSNorm: what
+        # `hidden_states[-1]` returned for Qwen3-VL under transformers 4, and what trained checkpoints expect.
+        # transformers 5 applies the norm to `hidden_states[-1]`, so read the norm's input instead.
+        pre_norm: list[Tensor] = []
+        handle = self.model.model.language_model.norm.register_forward_hook(
+            lambda _module, args, _output: pre_norm.append(cast(Tensor, args[0]))
+        )
+        try:
             self.model(
                 input_ids=tokens.input_ids,  # type: ignore
                 attention_mask=tokens.attention_mask,  # type: ignore
-                output_hidden_states=True,
-            ).hidden_states[-1],
-        )
+            )
+        finally:
+            handle.remove()
+        embeddings = pre_norm[-1]
 
         embeddings = embeddings[:, self.prompt_template_encoder_start_idx :, :]
         attn_mask = tokens.attention_mask[:, self.prompt_template_encoder_start_idx :]  # type: ignore

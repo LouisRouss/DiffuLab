@@ -77,7 +77,7 @@ class PrefGRPORewardModel(RewardModel):
         self.clip_processor: None | CLIPProcessor = None
         self.use_clip = use_clip
         if self.use_clip:
-            self.clip_model = CLIPModel.from_pretrained(clip_model_id)  # type: ignore
+            self.clip_model = CLIPModel.from_pretrained(clip_model_id, dtype=torch.float32)  # type: ignore
             self.clip_processor = CLIPProcessor.from_pretrained(clip_model_id)  # type: ignore
             self.clip_model.eval()
             for param in self.clip_model.parameters():  # type: ignore
