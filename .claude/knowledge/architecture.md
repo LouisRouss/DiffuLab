@@ -30,7 +30,8 @@ Outside the package:
 - `configs/`: Hydra config groups.
 - `examples/`: the composition roots, where Hydra builds the objects and wires them together.
 - `local/`: personal precompute scripts, untracked.
-- `tests/`: empty on `main`.
+- `tests/`: pytest suites under `tests/unit_tests/`, mirroring `src/diffulab/`, with shared
+  test doubles in `tests/fakes.py` (see `testing.md`).
 
 ## Layering
 
@@ -66,7 +67,8 @@ Diffuser.compute_loss -> Diffusion.compute_loss(denoiser, model_inputs, t, noise
       |   main loss   (flow: |(eps - x0) - v_hat|^2,  DDPM: |eps - eps_hat|^2)
       |   for L in extra_losses: loss_dict[L.name] = L(**batch["extra"])   # e.g. REPA, via a hook
       v
-dict[str, Tensor] -> Trainer sums the values -> accelerator.backward -> optimizer.step -> EMA.update
+dict[str, Tensor] -> Trainer sums the values -> accelerator.backward -> optimizer.step
+                  -> optimizer.zero_grad -> EMA.update     # step and zero_grad act once per accumulation window
 ```
 
 ### Sampling (`Diffuser.generate`)
@@ -166,4 +168,5 @@ add new ones without a reason, and list any you add here.
   and writes `diffuser.diffusion.shift`, which only `Flow` has. It is guarded by an assert on
   `model_type == "rectified_flow"`.
 
-Last verified: 2026-12-13 against `main` @ 68cd78e.
+Last verified: 2026-12-13 against `main` @ 68cd78e; the `tests/` entry and the training data flow
+against `fix/trainer-accumulation-ema` (base `main` @ b533096).

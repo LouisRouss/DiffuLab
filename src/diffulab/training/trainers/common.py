@@ -1,5 +1,6 @@
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Sized
 from datetime import datetime
 from math import ceil, sqrt
 from pathlib import Path
@@ -127,6 +128,48 @@ class Trainer(ABC):
         """
         return {k: v.to(self.accelerator.device) if isinstance(v, Tensor) else v for k, v in batch.items()}
 
+    def _create_ema(
+        self,
+        denoiser: Denoiser,
+        train_dataloader: Iterable[Any],
+        ema_ckpt: str | None = None,
+        epoch_start: int = 0,
+    ) -> EMA:
+        """
+        Builds the exponential moving average of the denoiser, optionally resumed from a checkpoint.
+        The EMA is not passed to `accelerator.prepare`: it is never trained, and since it registers the
+        online model as a submodule, a multi-GPU run would wrap it in DistributedDataParallel, which hides
+        `update()` and `ema_model`.
+        Args:
+            denoiser (Denoiser): The model being trained, before Accelerate wraps it.
+            train_dataloader (Iterable[Any]): The training batches. Its length gives the number of EMA updates
+                per epoch when resuming.
+            ema_ckpt (str | None, optional): Path to EMA weights written by `save_model` (`ema.pt`).
+                Defaults to None.
+            epoch_start (int, optional): Epoch the training resumes at. Defaults to 0.
+        Returns:
+            EMA: The EMA wrapper, on the accelerator's device.
+        Note:
+            `EMA.update()` copies the online weights over the average until its `initted` flag is set, and
+            while `step <= update_after_step`; its decay also warms up with `step`. Resuming restores both, so
+            the loaded weights are kept and averaged at the decay the run had reached. The trainers call
+            `update()` once per batch, so a run resumed at `epoch_start` has made
+            `epoch_start * len(train_dataloader)` updates. With `epoch_start=0`, the first update re-initializes
+            the EMA from the online model.
+        """
+        ema = EMA(
+            denoiser,
+            beta=self.ema_rate,
+            update_after_step=self.ema_update_after_step,
+            update_every=self.ema_update_every,
+        ).to(self.accelerator.device)
+        if ema_ckpt:
+            assert isinstance(train_dataloader, Sized), "Resuming the EMA needs a train_dataloader with a length."
+            ema.ema_model.load_state_dict(torch.load(ema_ckpt, map_location="cpu", weights_only=True))  # type: ignore
+            ema.initted.fill_(True)  # type: ignore
+            ema.step.fill_(epoch_start * len(train_dataloader))  # type: ignore
+        return ema
+
     def save_model(
         self,
         optimizer: Optimizer,
@@ -162,8 +205,7 @@ class Trainer(ABC):
         self.accelerator.save(optimizer.optimizer.state_dict(), self.save_path / "optimizer.pt")  # type: ignore
 
         if ema_denoiser is not None:
-            unwrapped_ema = self.accelerator.unwrap_model(ema_denoiser)  # type: ignore
-            self.accelerator.save(unwrapped_ema.ema_model.state_dict(), self.save_path / "ema.pt")  # type: ignore
+            self.accelerator.save(ema_denoiser.ema_model.state_dict(), self.save_path / "ema.pt")  # type: ignore
 
         if scheduler is not None:
             self.accelerator.save(scheduler.scheduler.state_dict(), self.save_path / "scheduler.pt")  # type: ignore
@@ -208,6 +250,37 @@ class Trainer(ABC):
         batch: ModelInput = next(iter(val_dataloader))["model_inputs"]
         x: Tensor = batch.pop("x")  # type: ignore
 
+        captions: list[str] = []
+        if "initial_context" in batch and isinstance(batch["initial_context"], list) and batch["initial_context"]:
+            if isinstance(batch["initial_context"][0], str):
+                captions = cast(list[str], batch["initial_context"])
+
+        self._log_generated_images(
+            diffuser,
+            batch,
+            data_shape=tuple(x.shape),
+            epoch=epoch,
+            val_steps=val_steps,
+            step_shift=step_shift,
+            guidance_scale=guidance_scale,
+            captions=captions,
+        )
+
+    def _log_generated_images(
+        self,
+        diffuser: "Diffuser",
+        model_inputs: ModelInput,
+        data_shape: tuple[int, ...],
+        epoch: int,
+        val_steps: int,
+        step_shift: float | None,
+        guidance_scale: float,
+        captions: list[str],
+    ) -> None:
+        """
+        Samples a batch of `data_shape` with `val_steps` diffusion steps and logs it: one image per caption
+        under 'val/samples' when there are captions, a grid under 'val/images' otherwise.
+        """
         original_steps = diffuser.n_steps
         train_shift = None
         if step_shift is not None:
@@ -216,13 +289,8 @@ class Trainer(ABC):
         else:
             diffuser.set_steps(val_steps)
 
-        images = diffuser.generate(data_shape=x.shape, model_inputs=batch, guidance_scale=guidance_scale)["x"]
+        images = diffuser.generate(data_shape=data_shape, model_inputs=model_inputs, guidance_scale=guidance_scale)["x"]
         images = (images * 0.5 + 0.5).clamp(0, 1).cpu().float()
-
-        captions: list[str] = []
-        if "initial_context" in batch and isinstance(batch["initial_context"], list) and batch["initial_context"]:
-            if isinstance(batch["initial_context"][0], str):
-                captions = cast(list[str], batch["initial_context"])
 
         if captions:
             to_log_samples = [wandb.Image(img, caption=cap) for img, cap in zip(images, captions)]

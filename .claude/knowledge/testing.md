@@ -16,34 +16,38 @@
   `include`), so fixtures and test functions are fully typed.
 - Throwaway scripts in your scratch space are fine for exploring, but they never replace tests.
 
-## Current state and one-time bootstrap
+## Current state and remaining bootstrap
 
-`main` has no test infrastructure yet: `tests/` holds only `__init__.py`, and `pytest` is not
-installed. Until the bootstrap below has landed, the first agent that writes tests does it:
+pytest is set up. It is in the `dev` extra, `[tool.pytest.ini_options]` in `pyproject.toml`
+configures it, and CI runs it on pull requests that are not drafts and on pushes to `main`
+(`.github/workflows/unit_tests.yml`). The project has no build backend, so `uv sync` does not
+install `diffulab`: `pythonpath = ["src"]` makes pytest import it from the source tree.
 
-1. Add pytest to the dev extra with `uv add --optional dev pytest`. pytest is the chosen runner,
-   but this changes `pyproject.toml` and `uv.lock`, so confirm with the user before running it.
-2. Add to `pyproject.toml`:
-   ```toml
-   [tool.pytest.ini_options]
-   testpaths = ["tests"]
-   markers = [
-       "slow: takes more than a few seconds; excluded from the quick loop",
-       "gpu: needs CUDA",
-   ]
-   ```
-3. Harvest from branch `test/unit_tests`. **Do not merge it.**
-   - Take `tests/conftest.py` (the autouse seed fixture) and the MMDiT and UNet suites under
-     `tests/unit_tests/networks/denoisers/`.
-   - Adapt them to the current contracts. Their `MockContextEmbedder` returns a tuple, but
-     `ContextEmbedder.forward` now returns a `ContextEmbedderOutput`.
-   - Add type annotations. The fixtures there are untyped and fail strict basedpyright.
-   - **Ignore that branch's `pyproject.toml` and `uv.lock`.** They are stale: they drop the exact
-     `diffusers` / `transformers` pins, the `prefgrpo` extra and basedpyright.
-4. Bring over `.github/workflows/unit_tests.yml`, fixing it first. It has `if:` directly under
-   `jobs:`, which is invalid; move that condition into the `tests` job.
-5. When done, delete these bootstrap steps, update the verify-loop note in `CLAUDE.md` and the
-   `test/unit_tests` row in `reference/workstreams.md`, and bump `Last verified`.
+What exists:
+
+- `tests/conftest.py`: the autouse fixture that seeds torch and Python's `random` (the GRPO loss
+  draws its timesteps with `random`).
+- `tests/fakes.py`: `InMemoryDataset`, `FakeContextEmbedder`, `PromptDenoiser` (a tiny denoiser
+  that takes GRPO's `context`) and `FakeRewardModel`.
+- `tests/unit_tests/training/trainers/conftest.py`: `make_trainer` builds a trainer on CPU with
+  `Accelerator`, `HOME_PATH` and `WANDB_DIR` patched and no tracker; `logged_images` records what
+  reaches `wandb.Image`. `make_trainer(..., multi_gpu=True)` wraps every prepared module that has
+  trainable parameters in DistributedDataParallel over a one-process gloo group, which catches
+  attribute access through the wrappers a multi-GPU run creates.
+- Suites for both trainers, `Flow.compute_loss_grpo`, `PrefGRPORewardModel` (patched backbone) and
+  the Qwen embedder.
+
+One bootstrap step remains: harvest the MMDiT and UNet suites from branch `test/unit_tests`
+(`tests/unit_tests/networks/denoisers/`). **Do not merge that branch.**
+
+- Adapt them to the current contracts. Their `MockContextEmbedder` returns a tuple, but
+  `ContextEmbedder.forward` now returns a `ContextEmbedderOutput`, and the SPRINT merge renamed
+  the widths to `inner_dim`.
+- Add type annotations. The fixtures there are untyped and fail strict basedpyright.
+- **Ignore that branch's `pyproject.toml` and `uv.lock`.** They are stale: they drop the exact
+  `diffusers` / `transformers` pins, the `prefgrpo` extra and basedpyright.
+- When done, delete this step, update the `test/unit_tests` row in `reference/workstreams.md`, and
+  bump `Last verified`.
 
 ## Layout and conventions
 
@@ -51,14 +55,14 @@ installed. Until the bootstrap below has landed, the first agent that writes tes
   tested in `tests/unit_tests/diffuse/modelizations/test_flow.py`.
 - Every test directory has an `__init__.py`. This avoids module-name collisions between
   same-named test files and lets tests import shared helpers as `from tests.fakes import ...`.
-- Shared **test doubles** live in `tests/fakes.py` (create it with the first one). These are tiny
-  implementations of the ABCs: a fake `ContextEmbedder`, `VisionTower`, `REPA` and
-  `RewardModel`, a tiny `Denoiser`, and a scripted "oracle" denoiser that returns a known target.
-  Shared fixtures go in the nearest `conftest.py`.
+- Shared **test doubles** live in `tests/fakes.py`. These are tiny implementations of the ABCs:
+  a fake `ContextEmbedder` and `RewardModel` exist; add a `VisionTower`, a `REPA` encoder or a
+  scripted "oracle" denoiser that returns a known target when a test first needs one. Shared
+  fixtures go in the nearest `conftest.py`.
 - Write one `Test<ClassName>` class per class under test, as on `test/unit_tests`, with small
   dimensions as class-scoped fixtures. Test names state the expectation:
   `test_add_noise_at_t1_returns_noise`.
-- Determinism: the root `conftest.py` seeds torch for every test. Compare floats with
+- Determinism: the root `conftest.py` seeds torch and `random` for every test. Compare floats with
   `torch.testing.assert_close`, never `==`.
 
 ## What a unit test here must not do
@@ -73,9 +77,10 @@ installed. Until the bootstrap below has landed, the first agent that writes tes
 - **No side effects outside `tmp_path`.** No wandb, and no writes to `~/experiments`,
   `~/.cache/diffulab` or `outputs/`.
 - **No `Trainer` construction without patching.** `Trainer.__init__` asserts that the accelerate
-  config exists, creates directories under `~` and initializes wandb. Test the logic trainers
-  call directly (`Diffuser.compute_loss`, `AverageMeter`, loss hooks). If a trainer method itself
-  must be tested, patch `Accelerator`, `HOME_PATH` and the trackers.
+  config exists, creates directories under `~` and initializes wandb. Build trainers with the
+  `make_trainer` fixture (`tests/unit_tests/training/trainers/conftest.py`), which patches all
+  three. A trainer change gets a test with `multi_gpu=True` as well: attribute access through
+  Accelerate's wrappers only fails there.
 
 ## Known bugs: strict xfail
 
@@ -117,7 +122,7 @@ Work in this order: highest value per effort first, with no downloads needed ear
 5. Datasets: the in-memory ones, `collate_fn`, `MultiARBatchSampler`, tiny MDS shards.
 6. Pretrained-model wrappers, with patched backbones.
 7. Config composition.
-8. Trainers last, with a patched `Accelerator`, or as a later integration suite.
+8. Trainers: extend the existing suites, built with `make_trainer`.
 
 Expect to hit `reference/gotchas.md` entries along the way (G3, G6, G8 and G9 at least). Use
 strict xfail as above, and report new bugs instead of fixing them.
@@ -131,4 +136,4 @@ uv run pytest -k "flow and add_noise" -x        # by name, stop at the first fai
 uv run pytest -m "not slow"                     # quick loop
 ```
 
-Last verified: 2026-12-13 against `main` @ 68cd78e.
+Last verified: 2026-12-13 against `fix/trainer-accumulation-ema` (base `main` @ b533096).
