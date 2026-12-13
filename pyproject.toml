@@ -30,6 +30,7 @@ dev = [
     "basedpyright>=1.1.396",
     "ruff>=0.9.7",
     "typos>=1.30.0",
+    "pytest>=9.2.0",
 ]
 repa = [
     "timm>=1.0.15",
@@ -67,6 +68,15 @@ ignore = [
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The project has no build backend, so `uv sync` does not install it: import it from the source tree.
+pythonpath = ["src"]
+markers = [
+    "slow: takes more than a few seconds; excluded from the quick loop",
+    "gpu: needs CUDA",
+]
 
 [tool.basedpyright]
 include = ["src/diffulab", "tests/", "examples/"]

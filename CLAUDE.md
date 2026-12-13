@@ -48,8 +48,7 @@ uv run python -c "import diffulab"    # import smoke test
 uv run pytest                         # unit tests: CPU-only, no downloads
 ```
 
-`pytest` is not set up on `main` yet. The first agent that writes tests performs the one-time
-bootstrap in `.claude/knowledge/testing.md`. Throwaway scripts are fine for exploring, but they
+CI also runs `pytest` (`unit_tests.yml`). Throwaway scripts are fine for exploring, but they
 don't replace tests. Never launch a training run as verification.
 
 ## Knowledge tiers

@@ -16,7 +16,7 @@ A change is done only when all of these pass locally:
 | Types: basedpyright **strict** over `src/diffulab`, `tests/`, `examples/` | `uv run basedpyright` | CI |
 | Spelling, markdown included | `uv run typos` (+ `uv run typos .claude` after editing knowledge docs) | CI `spelling.yml` |
 | Import smoke | `uv run python -c "import diffulab"` | you |
-| **Unit tests** | `uv run pytest` | you; CI once `unit_tests.yml` lands (see `testing.md` § Bootstrap) |
+| **Unit tests** | `uv run pytest` | you; CI `unit_tests.yml` (pull requests that are not drafts, pushes to `main`) |
 | All of the above + pyupgrade, EOF/whitespace, yaml/toml, large files, `uv-lock`, gitleaks | `uv run pre-commit run --all-files` | pre-commit hooks |
 
 - **Code carries its unit tests.** Every new or changed behavior under `src/diffulab/` ships with
