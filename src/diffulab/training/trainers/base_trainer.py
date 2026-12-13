@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable, cast
 
 import torch
 from ema_pytorch import EMA  # type: ignore[reportMissingTypeStubs]
@@ -12,6 +12,7 @@ from tqdm import tqdm
 
 from diffulab.datasets.base import BatchData
 from diffulab.networks.denoisers.common import Denoiser, ModelInput
+from diffulab.training.losses.common import LossFunction
 from diffulab.training.trainers.common import Trainer
 from diffulab.training.utils import AverageMeter
 
@@ -132,10 +133,12 @@ class BaseTrainer(Trainer):
                 averaging. Defaults to None.
         Note:
             - The method automatically handles device placement through the accelerator.
-            - Gradient accumulation is handled by the accelerator if configured.
+            - Gradient accumulation is handled by the accelerator: call this method inside
+              `accelerator.accumulate`. Gradients add up over the micro-batches of an accumulation window;
+              `step()` and `zero_grad()` of the prepared optimizer only act on the last one, so the gradients
+              must be cleared after the step, never before the backward pass.
             - Loss values are automatically tracked and can be accessed through the tracker.
         """
-        optimizer.zero_grad()
         model_inputs = batch["model_inputs"]
         timesteps = diffuser.draw_timesteps(model_inputs["x"].shape[0]).to(self.accelerator.device)
         model_inputs.update({"p": p_classifier_free_guidance})
@@ -149,8 +152,36 @@ class BaseTrainer(Trainer):
         optimizer.step()
         if scheduler is not None and per_batch_scheduler:
             scheduler.step()
+        optimizer.zero_grad()
         if ema_denoiser is not None:
             ema_denoiser.update()
+
+    @staticmethod
+    def _set_extra_losses_model(extra_losses: list[LossFunction], model: Denoiser) -> None:
+        """
+        Points the auxiliary losses (REPA, ...) at the model whose forward pass they read.
+        Args:
+            extra_losses (list[LossFunction]): The losses as built, before Accelerate wraps them: a wrapped loss
+                does not expose `set_model`.
+            model (Denoiser): The model the losses read, as built: forward hooks go on its own layers.
+        """
+        for loss in extra_losses:
+            loss.set_model(model)
+
+    def _prepare_extra_loss(self, loss: LossFunction) -> LossFunction:
+        """
+        Prepares an auxiliary loss for training: its trainable parameters (e.g. the REPA projection head) need the
+        same gradient synchronization as the denoiser's.
+        Args:
+            loss (LossFunction): The loss as built.
+        Returns:
+            LossFunction: The loss to call during training. On several GPUs it is wrapped in DistributedDataParallel,
+                which does not expose the loss's attributes: the wrapper is given the loss's `name`, the key
+                `Diffusion.compute_loss` stores the loss under.
+        """
+        prepared = cast(LossFunction, self.accelerator.prepare(loss))  # type: ignore
+        prepared.name = loss.name
+        return prepared
 
     @torch.no_grad()  # type: ignore
     def validation_step(
@@ -235,31 +266,30 @@ class BaseTrainer(Trainer):
             - Training metrics are logged using the configured accelerator's logging mechanism.
             - Model checkpoints are saved when validation loss improves.
             - EMA model is used for validation if enabled.
+            - `accelerator.prepare` may wrap the denoiser and the auxiliary losses (DistributedDataParallel,
+              torch.compile), and a wrapper does not expose their attributes. Attributes are read, and the
+              losses pointed at a model, on the modules as built.
         """
         if val_step_shift is not None:
             assert diffuser.model_type == "rectified_flow", (
                 "Time-shifting during validation is only supported for flow-based models."
             )
 
-        if not diffuser.denoiser.classifier_free:
+        denoiser = diffuser.denoiser
+        extra_losses = list(diffuser.extra_losses)
+
+        if not denoiser.classifier_free:
             p_classifier_free_guidance = 0
 
-        if self.use_ema:
-            ema_denoiser = EMA(
-                diffuser.denoiser,
-                beta=self.ema_rate,
-                update_after_step=self.ema_update_after_step,
-                update_every=self.ema_update_every,
-            ).to(self.accelerator.device)
-            if ema_ckpt:
-                ema_denoiser.ema_model.load_state_dict(torch.load(ema_ckpt, weights_only=True))  # type: ignore
-            ema_denoiser = self.accelerator.prepare(ema_denoiser)  # type: ignore
-        else:
-            ema_denoiser = None
+        # Created before the losses hook into the denoiser: the EMA deep-copies it, hooks included.
+        ema_denoiser = (
+            self._create_ema(denoiser, train_dataloader, ema_ckpt=ema_ckpt, epoch_start=epoch_start)
+            if self.use_ema
+            else None
+        )
 
-        for i, loss in enumerate(diffuser.extra_losses):
-            loss.set_model(diffuser.denoiser)
-            diffuser.extra_losses[i] = self.accelerator.prepare(loss)  # type: ignore
+        self._set_extra_losses_model(extra_losses, denoiser)
+        diffuser.extra_losses = [self._prepare_extra_loss(loss) for loss in extra_losses]
 
         if denoiser_ckpt:
             diffuser.denoiser.load_state_dict(
@@ -274,6 +304,12 @@ class BaseTrainer(Trainer):
         if diffuser.vision_tower:
             diffuser.vision_tower = self.accelerator.prepare_model(diffuser.vision_tower)  # type: ignore
 
+        # Frozen before prepare: DistributedDataParallel registers the parameters that require gradients
+        # when it wraps the model.
+        if denoiser.context_embedder is not None and not train_embedder:  # type: ignore
+            for param in denoiser.context_embedder.parameters():  # type: ignore
+                param.requires_grad = False
+
         diffuser.denoiser, train_dataloader, val_dataloader, optimizer = self.accelerator.prepare(  # type: ignore
             diffuser.denoiser, train_dataloader, val_dataloader, optimizer
         )
@@ -287,10 +323,6 @@ class BaseTrainer(Trainer):
 
         if scheduler is not None:
             scheduler = self.accelerator.prepare_scheduler(scheduler)  # type: ignore
-
-        if diffuser.denoiser.context_embedder is not None and not train_embedder:  # type: ignore
-            for param in diffuser.denoiser.context_embedder.parameters():  # type: ignore
-                param.requires_grad = False
 
         best_val_loss = float("inf")
 
@@ -338,8 +370,7 @@ class BaseTrainer(Trainer):
                 original_model: Denoiser = diffuser.denoiser  # type: ignore
                 if ema_denoiser is not None:
                     diffuser.denoiser = ema_denoiser.ema_model.eval()  # type: ignore
-                    for loss in diffuser.extra_losses:
-                        loss.set_model(ema_denoiser.ema_model)  # type: ignore
+                    self._set_extra_losses_model(extra_losses, ema_denoiser.ema_model)  # type: ignore
 
                 tq_val_batch = tqdm(
                     val_dataloader,  # type: ignore
@@ -379,14 +410,13 @@ class BaseTrainer(Trainer):
                                 epoch,
                                 val_steps,
                                 step_shift=val_step_shift,
-                                guidance_scale=4 if original_model.classifier_free else 0,  # type: ignore
+                                guidance_scale=4 if denoiser.classifier_free else 0,
                             )
 
                 if ema_denoiser is not None:
                     # Restore original model and eventual hooks
                     diffuser.denoiser = original_model
-                    for loss in diffuser.extra_losses:
-                        loss.set_model(original_model)  # type: ignore
+                    self._set_extra_losses_model(extra_losses, denoiser)
 
                 if total_loss < best_val_loss:
                     best_val_loss = total_loss

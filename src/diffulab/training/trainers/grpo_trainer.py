@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, cast
@@ -166,6 +167,29 @@ class GRPOTrainer(Trainer):
 
         return {"model_inputs": cast(ModelInput, repeated_inputs), "extra": repeated_extra}
 
+    @staticmethod
+    def _sample_shape(
+        diffuser: "Diffuser", batch_size: int, image_resolution: tuple[int, int]
+    ) -> tuple[int, int, int, int]:
+        """
+        Shape of the tensor the diffuser samples for `batch_size` images of `image_resolution` (H, W): latents
+        when it has a vision tower, RGB images otherwise.
+        """
+        if diffuser.vision_tower:
+            factor = diffuser.vision_tower.compression_factor
+            return (
+                batch_size,
+                diffuser.vision_tower.latent_channels,
+                image_resolution[0] // factor,
+                image_resolution[1] // factor,
+            )
+        return (batch_size, 3, image_resolution[0], image_resolution[1])  # only RGB images supported for now
+
+    @staticmethod
+    def _take_mini_batch(values: Mapping[str, Any], mini_batch: slice) -> dict[str, Any]:
+        """Selects `mini_batch` along the batch dimension of every tensor and list; other values are kept."""
+        return {k: v[mini_batch] if isinstance(v, (Tensor, list)) else v for k, v in values.items()}
+
     def sample_model(
         self,
         diffuser: "Diffuser",
@@ -193,27 +217,14 @@ class GRPOTrainer(Trainer):
         Returns:
             tuple[BatchData, SamplingOutput]:
                 - repeated_batch: The batch repeated n_image_per_prompt times.
-                - samples: SamplingOutput with concatenated results for all repeats.
+                - samples: SamplingOutput with concatenated results for all repeats. Its tensors are not inference
+                  tensors, so the GRPO loss can back-propagate through them.
 
         Raises:
             AssertionError: If no samples are produced.
         """
         original_batch_size = batch["model_inputs"]["context"].shape[0]
-
-        if diffuser.vision_tower:
-            data_shape = (
-                original_batch_size,
-                diffuser.vision_tower.latent_channels,
-                image_resolution[0] // diffuser.vision_tower.compression_factor,
-                image_resolution[1] // diffuser.vision_tower.compression_factor,
-            )
-        else:
-            data_shape = (
-                original_batch_size,
-                3,
-                image_resolution[0],
-                image_resolution[1],
-            )  # only RGB images supported for now
+        data_shape = self._sample_shape(diffuser, original_batch_size, image_resolution)
 
         # We sample noise for each element of the batch if not provided
         # same noises will be used for the sampling of same prompts
@@ -222,33 +233,63 @@ class GRPOTrainer(Trainer):
 
         repeated_batch = self.repeat_batch(batch, n_image_per_prompt)
 
-        grpo_sampling: SamplingOutput | None = None
+        mini_batch_samples: list[SamplingOutput] = []
         for mini_batch_idx in range(0, original_batch_size * n_image_per_prompt, original_batch_size):
-            model_inputs = cast(
-                ModelInput,
-                {
-                    k: v[mini_batch_idx : mini_batch_idx + original_batch_size]
-                    if isinstance(v, Tensor) or isinstance(v, list)
-                    else v
-                    for k, v in repeated_batch["model_inputs"].items()
-                },
+            mini_batch = slice(mini_batch_idx, mini_batch_idx + original_batch_size)
+            mini_batch_samples.append(
+                diffuser.generate(
+                    model_inputs=cast(ModelInput, self._take_mini_batch(repeated_batch["model_inputs"], mini_batch)),
+                    guidance_scale=guidance_scale,
+                    return_intermediates=True,
+                    return_latents=False,
+                )
             )
 
-            group_grpo_sampling = diffuser.generate(
-                model_inputs=model_inputs,
-                guidance_scale=guidance_scale,
-                return_intermediates=True,
-                return_latents=False,
-            )
+        assert mini_batch_samples, "No samples generated during GRPO sampling."
+        # `generate` runs in inference mode, and autograd cannot save its inference tensors for the backward pass
+        # of the GRPO loss. Concatenating outside inference mode copies them into normal tensors, even when there
+        # is a single mini-batch.
+        samples = {
+            k: torch.cat([cast(Tensor, mini_batch_sample[k]) for mini_batch_sample in mini_batch_samples], dim=0)
+            for k in mini_batch_samples[0]
+        }
+        return repeated_batch, cast(SamplingOutput, samples)
 
-            if grpo_sampling is None:
-                grpo_sampling = group_grpo_sampling
-            else:
-                for k, v in group_grpo_sampling.items():
-                    grpo_sampling[k] = torch.cat((cast(Tensor, grpo_sampling[k]), cast(Tensor, v)), dim=0)
+    def _grpo_loss(
+        self,
+        diffuser: "Diffuser",
+        repeated_batch: BatchData,
+        samples: SamplingOutput,
+        advantages: Tensor,
+        mini_batch: slice,
+        guidance_scale: float,
+    ) -> dict[str, Tensor]:
+        """
+        Computes the GRPO losses of the images `mini_batch` selects.
 
-        assert grpo_sampling is not None, "No samples generated during GRPO sampling."
-        return repeated_batch, grpo_sampling
+        Args:
+            diffuser (Diffuser): Diffusion/flow wrapper used for loss computation.
+            repeated_batch (BatchData): The batch, repeated once per image, as `sample_model` returns it.
+            samples (SamplingOutput): The sampling trajectories, as `sample_model` returns them.
+            advantages (Tensor): One advantage per image.
+            mini_batch (slice): The images to compute the loss on.
+            guidance_scale (float): Guidance scale the images were sampled with.
+
+        Returns:
+            dict[str, Tensor]: The losses, each a mean over the images of the mini-batch.
+        """
+        return diffuser.compute_loss(
+            model_inputs=cast(ModelInput, self._take_mini_batch(repeated_batch["model_inputs"], mini_batch)),
+            grpo=True,
+            grpo_args={
+                "sampling": self._take_mini_batch(samples, mini_batch),
+                "advantages": advantages[mini_batch],
+                "kl_beta": self.kl_beta,
+                "eps": self.eps,
+                "timestep_fraction": self.timestep_fraction,
+                "guidance_scale": guidance_scale,
+            },
+        )
 
     def training_step(
         self,
@@ -270,9 +311,16 @@ class GRPOTrainer(Trainer):
         The method:
         - Samples n_image_per_prompt images per prompt with diffuser.generate.
         - Computes per-sample advantages via the reward_model.
-        - Computes GRPO loss via diffuser.compute_loss(grpo=True, grpo_args=...).
-        - Backpropagates and steps the optimizer (and scheduler if per-batch).
+        - Computes GRPO loss via diffuser.compute_loss(grpo=True, grpo_args=...), on mini-batches of the size of
+          the original batch, and backpropagates each one scaled by the number of mini-batches: the gradients add
+          up to the gradient of the mean loss over all the images.
+        - Steps the optimizer once (and the scheduler if per-batch), then clears the gradients.
         - Optionally updates EMA.
+
+        Call it inside `accelerator.accumulate`: gradients also add up over the batches of an accumulation window,
+        and the prepared optimizer only steps and clears them on the last one. The policy takes a single step on the
+        images it sampled: the probability ratio of the GRPO objective stays at 1 (up to numerical noise), so its
+        clipping (`eps`) has no effect.
 
         Args:
             diffuser (Diffuser): Diffusion/flow wrapper used for sampling and loss computation.
@@ -290,7 +338,6 @@ class GRPOTrainer(Trainer):
         Returns:
             None
         """
-        optimizer.zero_grad()
         original_batch_size = batch["model_inputs"]["context"].shape[0]
         repeated_batch, samples = self.sample_model(
             diffuser,
@@ -303,43 +350,21 @@ class GRPOTrainer(Trainer):
         assert "extra" in repeated_batch and "captions" in repeated_batch["extra"], (
             "Captions are required in the extra field of the batch."
         )
-        advantages: Tensor = reward_model(images=samples["x"], context=repeated_batch["extra"]["captions"])
+        # `RewardModel.forward` runs in inference mode: copy its output into a tensor autograd can save.
+        advantages: Tensor = reward_model(images=samples["x"], context=repeated_batch["extra"]["captions"]).clone()
         for batch_idx in range(0, original_batch_size * n_image_per_prompt, original_batch_size):
-            batch_inputs = ModelInput(
-                **{
-                    k: cast(Tensor, v[batch_idx : batch_idx + original_batch_size])  # type: ignore
-                    for k, v in repeated_batch["model_inputs"].items()
-                }
-            )
-            batch_samples = SamplingOutput(
-                **{
-                    k: cast(Tensor, v[batch_idx : batch_idx + original_batch_size])  # type: ignore
-                    for k, v in samples.items()
-                }
-            )
-            batch_advantages = advantages[batch_idx : batch_idx + original_batch_size]
-
-            losses = diffuser.compute_loss(
-                model_inputs=batch_inputs,
-                grpo=True,
-                grpo_args={
-                    "sampling": batch_samples,
-                    "advantages": batch_advantages,
-                    "kl_beta": self.kl_beta,
-                    "eps": self.eps,
-                    "timestep_fraction": self.timestep_fraction,
-                    "guidance_scale": guidance_scale,
-                },
-            )
+            mini_batch = slice(batch_idx, batch_idx + original_batch_size)
+            losses = self._grpo_loss(diffuser, repeated_batch, samples, advantages, mini_batch, guidance_scale)
             for key, loss in losses.items():
                 tracker.update(loss.item(), key=f"train/{key}")
+            self.accelerator.backward(sum(losses.values()) / n_image_per_prompt)  # type: ignore
 
-            self.accelerator.backward(loss)  # type: ignore
-            optimizer.step()
-            if scheduler is not None and per_batch_scheduler:
-                scheduler.step()
-            if ema_denoiser is not None:
-                ema_denoiser.update()
+        optimizer.step()
+        if scheduler is not None and per_batch_scheduler:
+            scheduler.step()
+        optimizer.zero_grad()
+        if ema_denoiser is not None:
+            ema_denoiser.update()
 
     @torch.no_grad()  # type: ignore
     def validation_step(
@@ -380,37 +405,54 @@ class GRPOTrainer(Trainer):
             image_resolution=image_resolution,
             guidance_scale=guidance_scale,
         )
-        advantages: Tensor = reward_model(images=samples["x"], context=batch["extra"]["captions"])
+        assert "extra" in repeated_batch and "captions" in repeated_batch["extra"], (
+            "Captions are required in the extra field of the batch."
+        )
+        advantages: Tensor = reward_model(images=samples["x"], context=repeated_batch["extra"]["captions"])
         for batch_idx in range(0, original_batch_size * n_image_per_prompt, original_batch_size):
-            batch_inputs = ModelInput(
-                **{
-                    k: cast(Tensor, v[batch_idx : batch_idx + original_batch_size])  # type: ignore
-                    for k, v in repeated_batch["model_inputs"].items()
-                }
-            )
-            batch_samples = SamplingOutput(
-                **{
-                    k: cast(Tensor, v[batch_idx : batch_idx + original_batch_size])  # type: ignore
-                    for k, v in samples.items()
-                }
-            )
-            batch_advantages = advantages[batch_idx : batch_idx + original_batch_size]
-
-            losses = diffuser.compute_loss(
-                model_inputs=batch_inputs,
-                grpo=True,
-                grpo_args={
-                    "sampling": batch_samples,
-                    "advantages": batch_advantages,
-                    "kl_beta": self.kl_beta,
-                    "eps": self.eps,
-                    "timestep_fraction": self.timestep_fraction,
-                    "guidance_scale": guidance_scale,
-                },
-            )
-
+            mini_batch = slice(batch_idx, batch_idx + original_batch_size)
+            losses = self._grpo_loss(diffuser, repeated_batch, samples, advantages, mini_batch, guidance_scale)
             for key, loss in losses.items():
                 tracker.update(loss.item(), key=f"val/{key}")
+
+    @torch.no_grad()  # type: ignore
+    def log_images(
+        self,
+        diffuser: "Diffuser",
+        val_dataloader: Iterable[BatchDataGRPO] | Iterable[BatchData],
+        epoch: int,
+        val_steps: int = 50,
+        step_shift: float | None = None,
+        guidance_scale: float = 0,
+        image_resolution: tuple[int, int] = (512, 512),
+    ) -> None:
+        """
+        Logs one image per prompt of the first validation batch, sampled with the current state of the model.
+        GRPO batches hold prompts and no image, so the shape to sample comes from `image_resolution`.
+
+        Args:
+            diffuser (Diffuser): The diffusion model wrapper used for generating samples.
+            val_dataloader (Iterable[BatchDataGRPO]): Validation batches of prompts, with their captions in
+                `extra`.
+            epoch (int): Current training epoch number, used for logging.
+            val_steps (int, optional): Number of diffusion steps for the generation. Defaults to 50.
+            step_shift (float | None, optional): Time shift for the generation (flow models only).
+                Defaults to None.
+            guidance_scale (float, optional): Guidance scale for classifier-free guidance. Defaults to 0.
+            image_resolution (tuple[int, int], optional): Resolution (H, W) of the images. Defaults to (512, 512).
+        """
+        batch = cast(BatchDataGRPO, next(iter(val_dataloader)))
+        model_inputs = batch["model_inputs"]
+        self._log_generated_images(
+            diffuser,
+            cast(ModelInput, model_inputs),
+            data_shape=self._sample_shape(diffuser, model_inputs["context"].shape[0], image_resolution),
+            epoch=epoch,
+            val_steps=val_steps,
+            step_shift=step_shift,
+            guidance_scale=guidance_scale,
+            captions=batch["extra"]["captions"],
+        )
 
     def train(
         self,
@@ -465,22 +507,16 @@ class GRPOTrainer(Trainer):
               when validation loss improves.
             - Uses Hugging Face Accelerate for preparation, device placement, mixed precision, and logging.
         """
-        assert diffuser.denoiser.context_embedder is not None, (
+        denoiser = diffuser.denoiser  # as built: the wrappers of accelerator.prepare hide its attributes
+        assert denoiser.context_embedder is not None, (
             "Alignment training requires a context embedder in the denoiser model."
         )
 
-        if self.use_ema:
-            ema_denoiser = EMA(
-                diffuser.denoiser,
-                beta=self.ema_rate,
-                update_after_step=self.ema_update_after_step,
-                update_every=self.ema_update_every,
-            ).to(self.accelerator.device)
-            if ema_ckpt:
-                ema_denoiser.ema_model.load_state_dict(torch.load(ema_ckpt, weights_only=True))  # type: ignore
-            ema_denoiser = self.accelerator.prepare(ema_denoiser)  # type: ignore
-        else:
-            ema_denoiser = None
+        ema_denoiser = (
+            self._create_ema(denoiser, train_dataloader, ema_ckpt=ema_ckpt, epoch_start=epoch_start)
+            if self.use_ema
+            else None
+        )
 
         if denoiser_ckpt:
             diffuser.denoiser.load_state_dict(
@@ -497,6 +533,11 @@ class GRPOTrainer(Trainer):
 
         reward_model.set_n_image_per_prompt(n_image_per_prompt)
 
+        # Frozen before prepare: DistributedDataParallel registers the parameters that require gradients
+        # when it wraps the model.
+        for param in denoiser.context_embedder.parameters():  # type: ignore
+            param.requires_grad = False
+
         diffuser.denoiser, train_dataloader, val_dataloader, optimizer, reward_model = self.accelerator.prepare(  # type: ignore
             diffuser.denoiser, train_dataloader, val_dataloader, optimizer, reward_model
         )
@@ -510,9 +551,6 @@ class GRPOTrainer(Trainer):
 
         if scheduler is not None:
             scheduler = self.accelerator.prepare_scheduler(scheduler)  # type: ignore
-
-        for param in diffuser.denoiser.context_embedder.parameters():  # type: ignore
-            param.requires_grad = False
 
         best_val_loss = float("inf")
 
@@ -606,7 +644,8 @@ class GRPOTrainer(Trainer):
                                 val_dataloader,  # type: ignore
                                 epoch,
                                 val_steps,
-                                guidance_scale=4,
+                                guidance_scale=guidance_scale,
+                                image_resolution=image_resolution,
                             )
 
                 if ema_denoiser is not None:

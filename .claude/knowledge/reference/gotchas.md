@@ -1,8 +1,9 @@
 # Gotchas: verified sharp edges
 
 > Tier 3. Read this **first when debugging**, and before editing any file listed below. Every
-> entry was confirmed in the code at `main` @ 68cd78e (2026-12-13). Line numbers drift, so
-> re-check before relying on them.
+> entry was confirmed in the code at `main` @ 68cd78e (2026-12-13); G15 to G19 on
+> `fix/trainer-accumulation-ema` (base `main` @ b533096). Line numbers drift, so re-check before
+> relying on them.
 >
 > Rules: fix an entry only when your task is about it, otherwise report it (non-negotiable #7).
 > Tests that hit an entry assert the correct behavior and are marked
@@ -36,8 +37,9 @@
   `ModelOutput["features"]` from MMDiT gets nothing.
 
 ### G4. No checkpoint is ever written without a validation loader
-- **Where:** `BaseTrainer.train`: `save_model` (`base_trainer.py:393`) is only called inside
-  `if val_dataloader is not None:` (line 336), and only when the validation loss improves.
+- **Where:** `BaseTrainer.train`: `save_model` (`base_trainer.py:423`) is only called inside
+  `if val_dataloader is not None:` (line 368), and only when the validation loss improves.
+  `GRPOTrainer.train` does the same (`grpo_trainer.py:600` and `656`).
 - **Do:** Always pass a validation loader, or add explicit saving if the task calls for it.
 
 ### G5. Extra-loss parameters are not optimized unless the script adds them
@@ -45,6 +47,32 @@
   but `examples/train_repa_txt_to_img.py` adds only `repa_loss.proj`.
 - **Symptom:** Enabling `perceiver_resampler.use_resampler` in the txt-to-img run leaves the
   resampler at its random initialization.
+
+### G15. The GRPO loss only works with one prompt per batch
+- **Where:** `Flow.compute_loss_grpo` (`flow.py:367-369`). `advantages` has shape `(B,)`, but
+  `prob_ratios` has the per-element shape `(B, C, H, W)` of the Euler-Maruyama `logprob`, so
+  `advantages * prob_ratios` broadcasts the advantages along the image width.
+- **Symptom:** A `RuntimeError` when a mini-batch holds several images and `B != W`, and silently
+  misplaced advantages when `B == W`. `GRPOTrainer` cuts its mini-batches to the size of the
+  prompt batch, so GRPO only runs on batches of one prompt.
+- **Test:** `tests/unit_tests/diffuse/modelizations/test_flow.py` (strict xfail).
+
+### G18. GRPO keeps an arbitrary checkpoint
+- **Where:** `GRPOTrainer.train` saves when the summed `val/*` loss improves
+  (`grpo_trainer.py:656`).
+- **Cause:** The GRPO validation loss is about 0 whatever the model. The images come from the
+  current policy, so the probability ratio is 1; the advantages are standardized to mean 0 per
+  prompt; and the KL term compares the model with itself.
+- **Symptom:** The first validation always saves, and later ones save on numerical noise. A reward
+  metric would be needed to select checkpoints; the trainer only sees standardized advantages.
+
+### G19. Resuming restarts the LR schedule and the extra losses
+- **Where:** `Trainer.save_model` writes `scheduler.pt` and `<LossFunction.name>.pt`, but neither
+  `train` method can load them, and no checkpoint records its epoch.
+- **Symptom:** A resumed run restarts the scheduler and the REPA projection head from scratch
+  unless the script loads them. `epoch_start` must be passed by hand (it also sets the EMA step
+  count), and because checkpoints are only written when the validation loss improves (G4), the
+  last one may predate the last epoch.
 
 ## Crashes
 
@@ -93,6 +121,24 @@
 - **Do:** treat it as work in progress. Ask the maintainer before building the missing dataset or
   script, which may exist locally.
 
+### G16. GRPO can't drive MMDiT, DDT or SprintDiT
+- **Where:** `ModelInputGRPO` (`networks/denoisers/common.py:25`) keys the text embeddings
+  `context`, and `Flow.denoise` and `compute_loss_grpo` pass that key to the denoiser as a keyword.
+  `MMDiT`, `DDT` and `SprintDiT` take `initial_context`; only `UNetModel` takes `context` (G8).
+- **Symptom:** `TypeError: MMDiT.forward() got an unexpected keyword argument 'context'` at the
+  first sampling step.
+- **Test:** `test_grpo_trainer.py::TestGRPOTrainerSampling` (strict xfail).
+
+### G17. `PrefGRPORewardModel` rejects every caption list
+- **Where:** `networks/rewards/grpo.py`. `forward` asserts one caption per prompt (line 506), but
+  its docstring, and `compute_pairwise_advantages` (line 382), which receives the same list, want
+  one per image. Line 390 also zips the `P * n(n-1)/2` image pairs with the `P * n` captions.
+- **Symptom:** An `AssertionError` whenever `n_image_per_prompt > 1`. Behind it, pairs get another
+  image's caption unless `n = 3` (which matters with several prompts), and for `n >= 4` the `zip`
+  drops every pair past the first `P * n`.
+- **Note:** `GRPOTrainer` passes one caption per image, as `forward` documents.
+- **Test:** `tests/unit_tests/networks/rewards/test_grpo.py` (strict xfail).
+
 ## Tooling
 
 ### G12. The declared Python floor is wrong
@@ -105,4 +151,5 @@ needs 3.11. Treat 3.11 as the floor, and 3.13 as the development interpreter.
 - **Effect:** Changes to only `examples/` or the CI file itself skip format, lint and typecheck
   in CI, so run them locally.
 
-Last verified: 2026-12-13 against `main` @ 68cd78e.
+Last verified: 2026-12-13 against `main` @ 68cd78e; G4 and G15 to G19 against
+`fix/trainer-accumulation-ema` (base `main` @ b533096).
