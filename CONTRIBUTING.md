@@ -17,7 +17,7 @@ We welcome contributions to DiffuLab! This guide will help you understand our de
 
 ### Prerequisites
 
-- Python 3.10 or higher
+- Python 3.11 or higher
 - [Astral UV](https://docs.astral.sh/uv/) package manager
 - Git
 

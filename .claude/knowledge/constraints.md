@@ -31,8 +31,8 @@ A change is done only when all of these pass locally:
 
 ## 2. Python and typing (MUST)
 
-- **Interpreter:** 3.13 (`.python-version`). `pyproject.toml` says `>=3.10`, but the code already
-  uses `typing.NotRequired`, so 3.11 is the real floor. Don't use PEP 695 syntax (`type X = ...`,
+- **Interpreter:** 3.13 (`.python-version`). The floor is 3.11 (`requires-python` in
+  `pyproject.toml`; the code uses `typing.NotRequired`). Don't use PEP 695 syntax (`type X = ...`,
   `def f[T]()`) or anything else newer than 3.11.
 - **basedpyright strict, 0 errors.** Annotate every parameter and return value. Prefer precise
   types over `Any`. Reserve `Any` for slots that are open by contract (`initial_context: Any`).

@@ -95,10 +95,6 @@
 
 ## Tooling
 
-### G12. The declared Python floor is wrong
-`pyproject.toml` says `requires-python >= 3.10`, but `typing.NotRequired` (used in 24 places)
-needs 3.11. Treat 3.11 as the floor, and 3.13 as the development interpreter.
-
 ### G13. The CI path filter misses some changes
 - **Where:** `.github/workflows/ci.yaml` filters on `src/**`, `tests/**`, `scripts/**` and
   `.github/workflows/ci.yml` (but the file is `ci.yaml`).
