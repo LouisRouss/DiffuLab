@@ -74,14 +74,21 @@ class QwenTextEmbedder(ContextEmbedder):
             return_tensors="pt",
         ).to(self.model.device)
 
-        embeddings = cast(
-            Tensor,
+        # The embeddings are the last decoder layer's output *before* the final RMSNorm: what
+        # `hidden_states[-1]` returned for Qwen3-VL under transformers 4, and what trained checkpoints expect.
+        # transformers 5 applies the norm to `hidden_states[-1]`, so read the norm's input instead.
+        pre_norm: list[Tensor] = []
+        handle = self.model.model.language_model.norm.register_forward_hook(
+            lambda _module, args, _output: pre_norm.append(cast(Tensor, args[0]))
+        )
+        try:
             self.model(
                 input_ids=tokens.input_ids,  # type: ignore
                 attention_mask=tokens.attention_mask,  # type: ignore
-                output_hidden_states=True,
-            ).hidden_states[-1],
-        )
+            )
+        finally:
+            handle.remove()
+        embeddings = pre_norm[-1]
 
         embeddings = embeddings[:, self.prompt_template_encoder_start_idx :, :]
         attn_mask = tokens.attention_mask[:, self.prompt_template_encoder_start_idx :]  # type: ignore

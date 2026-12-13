@@ -87,7 +87,7 @@ A change is done only when all of these pass locally:
   VAE, DC-AE, DINOv2/v3, the SD3 text encoders, reward VLMs. Don't instantiate them in checks or
   tests. Use tiny stand-ins that satisfy the ABC instead.
 - Wrap modules that break `torch.compile` with `torch._dynamo.disable`, as
-  `QwenTextEmbedder.forward` does.
+  `SmolVLMTextEmbedder.forward` does.
 
 ## 6. Side effects, data and safety (MUST)
 

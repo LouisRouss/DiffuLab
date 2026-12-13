@@ -44,12 +44,15 @@ Common transformer anatomy (MMDiT, DDT):
   `forward(context, p) -> ContextEmbedderOutput`.
 - **The embedder applies dropout itself.** The denoiser passes `p` through, and the embedder
   replaces dropped prompts with `""`.
-- `QwenTextEmbedder`: a Qwen3-VL last hidden state, computed after a fixed system-prompt template
-  (the template's token prefix is cut at `prompt_template_encoder_start_idx`). It returns
-  `attn_mask` and is excluded from compilation with `@torch._dynamo.disable`.
+- `QwenTextEmbedder`: the Qwen3-VL last decoder layer's output **before** the final RMSNorm,
+  computed after a fixed system-prompt template (the template's token prefix is cut at
+  `prompt_template_encoder_start_idx`). It returns `attn_mask`. That pre-norm tensor is what
+  transformers 4 returned as `hidden_states[-1]` and what trained checkpoints expect; transformers 5
+  normalizes `hidden_states[-1]`, so the embedder reads the final norm's input through a hook.
+  Unlike SmolVLM, its `forward` is not wrapped in `@torch._dynamo.disable`.
 - `SD3TextEmbedder`: CLIP-L + CLIP-G (pooled) + T5, with `n_output = 2`.
-- `SmolVLMTextEmbedder`: same pattern as Qwen with SmolVLM-256M (lighter), also
-  `@torch._dynamo.disable`.
+- `SmolVLMTextEmbedder`: same pattern as Qwen with SmolVLM-256M (lighter); its `forward` is
+  wrapped in `@torch._dynamo.disable`.
 - `PrecomputedEmbedder`: no backbone. `initial_context` is an already-computed
   `ContextEmbedderOutput` (`embeddings` + `attn_mask`), and dropout swaps in a **null embedding**
   loaded from `path_null_embedding`. Pairs with the offline text-embedding stage in `data.md`.
